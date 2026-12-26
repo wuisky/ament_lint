@@ -20,6 +20,7 @@ import copy
 import json
 from multiprocessing.pool import ThreadPool
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -41,14 +42,7 @@ DEFAULT_CHECKS = 'clang-diagnostic-*,clang-analyzer-*'
 
 def has_clang_tidy_file(file_path):
     """Return whether a .clang-tidy file exists in a parent directory of the file."""
-    directory = os.path.dirname(os.path.abspath(file_path))
-    while True:
-        if os.path.isfile(os.path.join(directory, '.clang-tidy')):
-            return True
-        parent_directory = os.path.dirname(directory)
-        if parent_directory == directory:
-            return False
-        directory = parent_directory
+    return any((d / '.clang-tidy').is_file() for d in Path(os.path.abspath(file_path)).parents)
 
 
 def is_unittest_source(package, file_path):
