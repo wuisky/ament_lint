@@ -33,6 +33,24 @@ from ament_lint.filesystem_helpers import find_executable
 import yaml
 
 
+# The checks which are used when neither a config file is passed nor a
+# .clang-tidy file is found for a source file.
+# These used to be the default of clang-tidy itself before LLVM 22.
+DEFAULT_CHECKS = 'clang-diagnostic-*,clang-analyzer-*'
+
+
+def has_clang_tidy_file(file_path):
+    """Return whether a .clang-tidy file exists in a parent directory of the file."""
+    directory = os.path.dirname(os.path.abspath(file_path))
+    while True:
+        if os.path.isfile(os.path.join(directory, '.clang-tidy')):
+            return True
+        parent_directory = os.path.dirname(directory)
+        if parent_directory == directory:
+            return False
+        directory = parent_directory
+
+
 def is_unittest_source(package, file_path):
     """Return whether a file is located in the package's test directory."""
     normalized_file_path = file_path.replace('\\', '/')
@@ -50,7 +68,9 @@ def main(argv: list[str] = sys.argv[1:]) -> Literal[None, 1]:
         metavar='path',
         default=None,
         dest='config_file',
-        help='The config file')
+        help='The config file. If not passed, and no ".clang-tidy" file is found in '
+             'a parent directory of a source file, the checks "%s" are used' %
+             DEFAULT_CHECKS)
     parser.add_argument(
         'paths',
         nargs='*',
@@ -177,20 +197,24 @@ def main(argv: list[str] = sys.argv[1:]) -> Literal[None, 1]:
             return False
 
         def start_subprocess(full_cmd):
+            returncode = 0
             output = ''
+            errors = ''
             try:
                 output = subprocess.check_output(
                     full_cmd,
-                    stderr=subprocess.DEVNULL
+                    stderr=subprocess.PIPE
                 ).decode()
             except subprocess.CalledProcessError as e:
                 print('The invocation of "%s" failed with error code %d: %s' %
                       (os.path.basename(clang_tidy_bin), e.returncode, e),
                       file=sys.stderr)
+                returncode = e.returncode
                 # Attempt to recover output, if any was found (eg - if
                 # WarningsAsErrors was specified in the config file).
                 output = e.output.decode('utf-8')
-            return output
+                errors = e.stderr.decode('utf-8')
+            return (returncode, output, errors)
 
         files = []
         async_outputs = []
@@ -208,12 +232,18 @@ def main(argv: list[str] = sys.argv[1:]) -> Literal[None, 1]:
             # relative paths are relative to the directory of the entry
             file_path = os.path.normpath(os.path.join(item['directory'], item['file']))
             files.append(file_path)
-            full_cmd = cmd + [file_path]
+            full_cmd = list(cmd)
+            if args.config_file is None and not has_clang_tidy_file(file_path):
+                # do not rely on the default checks of clang-tidy, which depend
+                # on its version and may even be empty
+                full_cmd.append('--checks=%s' % DEFAULT_CHECKS)
+            full_cmd.append(file_path)
             async_outputs.append(
-                (item['directory'], pool.apply_async(start_subprocess, (full_cmd,))))
+                (file_path, item['directory'], pool.apply_async(start_subprocess, (full_cmd,))))
 
         outputs = [
-            (directory, async_output.get()) for directory, async_output in async_outputs]
+            (file_path, directory, async_output.get())
+            for file_path, directory, async_output in async_outputs]
 
         return (files, outputs)
 
@@ -237,10 +267,9 @@ def main(argv: list[str] = sys.argv[1:]) -> Literal[None, 1]:
     error_re = re.compile('(.+?\\.(?:%s)):(\\d+):(\\d+): (?:warning:|error:)' %
                           '|'.join(extensions))
 
-    for directory, output in outputs:
-        if not output:
-            continue
-        print(output)
+    for file_path, directory, (returncode, output, errors) in outputs:
+        if output:
+            print(output)
         current_file = None
         data = {}
         for line in output.splitlines():
@@ -264,6 +293,16 @@ def main(argv: list[str] = sys.argv[1:]) -> Literal[None, 1]:
                 data['code_correct_rec'] = data.get('code_correct_rec', '') + line + '\n'
         if current_file is not None:
             report[current_file].append(copy.deepcopy(data))
+        elif returncode != 0:
+            # clang-tidy failed without reporting any issue (e.g. because no
+            # checks are enabled), which means that the file was not checked
+            print(errors, file=sys.stderr)
+            report[file_path].append({
+                'line_no': 0,
+                'offset_in_line': 0,
+                'error_msg': 'clang-tidy failed with error code %d: %s' %
+                             (returncode, errors.strip()),
+            })
 
     if args.xunit_file:
         folder_name = os.path.basename(os.path.dirname(args.xunit_file))

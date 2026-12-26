@@ -30,6 +30,10 @@ If ``<paths>`` is a directory, it will be recursively searched for
 "compile_commands.json" file.
 
 The ``--config`` allows you to set the path to the .clang-tidy file to use.
+If it is not passed, clang-tidy uses the closest ``.clang-tidy`` file in a
+parent directory of each source file.
+If there is none either, the checks ``clang-diagnostic-*,clang-analyzer-*``
+are used.
 
 The ``--explain-config`` option will explain the origin of the enabled
 configuration checks.
